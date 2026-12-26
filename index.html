@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Une Petite Flèche ? Caméra</title>
+<style>
+:root{--bg:#f2f4f8;--fg:#14213d;--card:#fff;--red:#d7263d}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#14213d;--fg:#f2f4f8;--card:#223256}}
+body{margin:0;padding:12px;background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif;max-width:640px;margin:auto}
+h1{font-style:italic;font-size:22px;margin:4px 0 10px}
+canvas{width:100%;background:#000;border-radius:8px;touch-action:none}
+button,input,select{font:inherit;padding:10px;border-radius:8px;border:1px solid #8886;background:var(--card);color:var(--fg)}
+button.main{background:var(--red);color:#fff;border:0}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.row>*{flex:1;min-width:0}
+#status{font-weight:600;min-height:1.4em}
+#scores div{background:var(--card);padding:10px;border-radius:8px;text-align:center;border-bottom:4px solid transparent}
+#scores div.on{border-color:var(--red)}
+#scores b{display:block;font-size:42px}
+</style></head><body>
+<h1>Une Petite Flèche ?</h1>
+<div id="setup">
+<div class="row"><input id="p1" placeholder="Joueur 1"><input id="p2" placeholder="Joueur 2"></div>
+<div class="row"><select id="mode"><option>501</option><option>301</option></select>
+<select id="out"><option value="1">Finir sur un double</option><option value="0">Sortie libre</option></select></div>
+<div class="row"><button class="main" id="start">Activer la caméra</button></div>
+</div>
+<p id="status">Fixe le téléphone sur un support, un peu de côté, cible entière visible.</p>
+<canvas id="c" width="480" height="640"></canvas>
+<div class="row" id="scores"></div>
+<div class="row" id="darts"></div>
+<div class="row"><button id="calib">Recalibrer</button><button id="miss">Flèche ratée</button><button id="next">Joueur suivant</button><button id="undo">Annuler le tour</button></div>
+<video id="v" playsinline muted hidden></video>
+<script>
+const $=id=>document.getElementById(id),c=$('c'),g=c.getContext('2d',{willReadFrequently:true}),v=$('v');
+const SEC=[20,1,18,4,13,6,10,15,2,17,3,19,7,16,8,11,14,9,12,5];
+const STEPS=['entre le 20 et le 1 (en haut)','entre le 6 et le 10 (à droite)','entre le 3 et le 19 (en bas)','entre le 11 et le 14 (à gauche)'];
+const MM=[9,99,189,279].map(a=>{const r=a*Math.PI/180;return[170*Math.sin(r),-170*Math.cos(r)]});
+let W,H,pts=[],toBoard,toImg,zone,prev,ref,empty,still=0,turn=[],tips=[],players=[],cur=0,hist=[],winner=null,running=false;
+
+function homography(a,b){
+ const M=[];a.forEach(([x,y],i)=>{const[u,w]=b[i];M.push([x,y,1,0,0,0,-u*x,-u*y,u],[0,0,0,x,y,1,-w*x,-w*y,w])});
+ for(let i=0;i<8;i++){let m=i;for(let r=i+1;r<8;r++)if(Math.abs(M[r][i])>Math.abs(M[m][i]))m=r;[M[i],M[m]]=[M[m],M[i]];
+  for(let r=0;r<8;r++)if(r!==i){const f=M[r][i]/M[i][i];for(let k=i;k<9;k++)M[r][k]-=f*M[i][k]}}
+ const h=M.map((r,i)=>r[8]/r[i]);
+ return(x,y)=>{const d=h[6]*x+h[7]*y+1;return[(h[0]*x+h[1]*y+h[2])/d,(h[3]*x+h[4]*y+h[5])/d]};
+}
+function scoreAt(x,y){
+ const[X,Y]=toBoard(x,y),r=Math.hypot(X,Y);
+ if(r<=6.4)return{n:25,m:2};if(r<=16)return{n:25,m:1};if(r>170)return{n:0,m:1};
+ const a=(Math.atan2(X,-Y)*180/Math.PI+360+9)%360,n=SEC[Math.floor(a/18)];
+ return{n,m:r>=162?2:r>=99&&r<=107?3:1};
+}
+const label=d=>!d.n?'Raté':d.n===25?(d.m===2?'Bull 50':'25'):['','','D','T'][d.m]+d.n;
+const say=t=>{try{const u=new SpeechSynthesisUtterance(String(t));u.lang='fr-FR';speechSynthesis.speak(u)}catch(e){}};
+const status=t=>$('status').textContent=t;
+
+function state(){
+ const p=players[cur],tot=turn.reduce((s,d)=>s+d.n*d.m,0),left=p.left-tot,dbl=$('out').value==='1',last=turn[turn.length-1];
+ const win=left===0&&(!dbl||last.m===2),bust=left<0||(dbl&&left===1)||(left===0&&!win);
+ return{tot,left,win,bust};
+}
+function render(){
+ const s=state();
+ $('scores').innerHTML='';
+ players.forEach((p,i)=>{const d=document.createElement('div');if(i===cur)d.className='on';
+  d.textContent=p.name;const b=document.createElement('b');b.textContent=i===cur?(s.bust?p.left:s.left):p.left;d.append(b);$('scores').append(d)});
+ $('darts').innerHTML='';
+ turn.forEach((d,i)=>{const e=document.createElement('select');
+  const all=[{n:0,m:1},{n:25,m:1},{n:25,m:2}];for(let n=1;n<=20;n++)for(let m=1;m<=3;m++)all.push({n,m});
+  all.forEach((o,k)=>e.add(new Option(label(o),k,false,o.n===d.n&&o.m===d.m)));
+  e.onchange=()=>{turn[i]=all[e.value];winner=null;check()};$('darts').append(e)});
+}
+function check(){
+ render();if(!turn.length)return;const s=state();
+ if(s.win){winner=cur;status(players[cur].name+' gagne la manche !');say('Jeu, '+players[cur].name)}
+ else if(s.bust){status('Dépassement. Retire les flèches.');say('Dépassement')}
+ else if(turn.length===3){status(s.tot+' points. Retire les flèches.');say(s.tot)}
+ else status(label(turn[turn.length-1])+'. Flèche suivante.');
+}
+function add(d){const s=turn.length?state():{};if(turn.length<3&&!s.win&&!s.bust&&winner===null){turn.push(d);check()}}
+function endTurn(){
+ if(!turn.length||winner!==null)return;const s=state();
+ hist.push({cur,left:players[cur].left});if(!s.bust)players[cur].left=s.left;
+ cur=(cur+1)%players.length;turn=[];tips=[];render();status('À '+players[cur].name+' de jouer.');say('À '+players[cur].name);
+}
+
+function gray(){
+ const d=g.getImageData(0,0,W,H).data,o=new Uint8Array(W*H);
+ for(let i=0;i<o.length;i++)o[i]=(d[4*i]*3+d[4*i+1]*6+d[4*i+2])/10;
+ return o;
+}
+function diff(a,b){const m=new Uint8Array(a.length);let n=0;for(let i=0;i<a.length;i++)if(zone[i]&&Math.abs(a[i]-b[i])>28){m[i]=1;n++}return{m,n}}
+function findTip(m){
+ let best=[];
+ for(let i=0;i<m.length;i++)if(m[i]){const q=[i];m[i]=0;for(let k=0;k<q.length;k++){const p=q[k];
+  for(const dx of[-2,-1,0,1,2])for(const dy of[-2,-1,0,1,2]){const j=p+dx+dy*W;if(m[j]){m[j]=0;q.push(j)}}}
+  if(q.length>best.length)best=q}
+ if(best.length<40)return null;
+ const P=best.map(i=>[i%W,i/W|0]);let mx=0,my=0;P.forEach(p=>{mx+=p[0];my+=p[1]});mx/=P.length;my/=P.length;
+ let xx=0,yy=0,xy=0;P.forEach(([x,y])=>{xx+=(x-mx)**2;yy+=(y-my)**2;xy+=(x-mx)*(y-my)});
+ const t=Math.atan2(2*xy,xx-yy)/2,ux=Math.cos(t),uy=Math.sin(t);
+ const Q=P.map(([x,y])=>({x,y,a:(x-mx)*ux+(y-my)*uy,w:Math.abs((y-my)*ux-(x-mx)*uy)})).sort((p,q)=>p.a-q.a);
+ const k=Math.max(5,Q.length/5|0),lo=Q.slice(0,k),hi=Q.slice(-k),wid=s=>s.reduce((t,p)=>t+p.w,0);
+ // la pointe est l'extrémité la plus fine (l'ailette est large)
+ const end=wid(lo)<wid(hi)?Q.slice(0,4):Q.slice(-4);
+ return[end.reduce((s,p)=>s+p.x,0)/4,end.reduce((s,p)=>s+p.y,0)/4];
+}
+function analyse(now){
+ const a=diff(now,ref),e=diff(now,empty),before=diff(ref,empty).n,area=zone.area;
+ if(tips.length&&e.n<area*.0012){ref=empty=now;
+  if(winner===null)endTurn();else{players.forEach(p=>p.left=+$('mode').value);cur=(winner+1)%2;winner=null;turn=[];tips=[];hist=[];render();status('Nouvelle manche. À '+players[cur].name+'.')}return}
+ if(a.n<area*.0015){ref=now;if(!turn.length)empty=now;return}
+ if(a.n>area*.12)return; // main ou personne devant la cible
+ if(e.n<before){ref=now;return} // retrait en cours
+ const tip=findTip(a.m);ref=now;
+ if(tip){tips.push(tip);add(scoreAt(...tip))}
+}
+function overlay(){
+ g.strokeStyle='#ffd166';g.lineWidth=1;
+ if(toImg){for(const r of[16,99,107,162,170]){g.beginPath();for(let a=0;a<=72;a++){const p=toImg(r*Math.sin(a*Math.PI/36),r*Math.cos(a*Math.PI/36));a?g.lineTo(...p):g.moveTo(...p)}g.stroke()}}
+ g.fillStyle='#d7263d';for(const p of pts.length<4?pts:tips){g.beginPath();g.arc(p[0],p[1],5,0,7);g.fill()}
+}
+function loop(){
+ g.drawImage(v,0,0,W,H);
+ if(toBoard){const now=gray();
+  const moving=diff(now,prev).n>zone.area*.002;still=moving?0:still+1;prev=now;
+  if(still===4){if(!ref){ref=empty=now;status('À '+players[cur].name+' de jouer.')}else analyse(now)}}
+ overlay();setTimeout(loop,120);
+}
+function calibrate(){pts=[];toBoard=toImg=ref=null;tips=[];status('Cible vide. Touche le bord extérieur du double, '+STEPS[0]+'.')}
+c.onpointerdown=ev=>{
+ if(!running||pts.length>3)return;const r=c.getBoundingClientRect();
+ pts.push([(ev.clientX-r.left)*W/r.width,(ev.clientY-r.top)*H/r.height]);
+ if(pts.length<4)return status('Puis '+STEPS[pts.length]+'.');
+ toImg=homography(MM,pts);const f=homography(pts,MM);
+ zone=new Uint8Array(W*H);zone.area=0;
+ for(let y=2;y<H-2;y++)for(let x=2;x<W-2;x++)if(Math.hypot(...f(x,y))<230){zone[y*W+x]=1;zone.area++}
+ prev=new Uint8Array(W*H);still=0;toBoard=f;status('Ne bouge plus, je mémorise la cible vide…');
+};
+$('start').onclick=async()=>{
+ try{v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280}}});await v.play()}
+ catch(e){return status('Caméra indisponible : ouvre la page en https dans Chrome ou Safari et autorise la caméra.')}
+ W=c.width=480;H=c.height=Math.round(480*v.videoHeight/v.videoWidth);
+ players=[$('p1').value||'Joueur 1',$('p2').value||'Joueur 2'].map(name=>({name,left:+$('mode').value}));
+ $('setup').hidden=true;running=true;render();calibrate();loop();
+ try{await navigator.wakeLock.request('screen')}catch(e){}
+};
+$('calib').onclick=()=>running&&calibrate();
+$('miss').onclick=()=>running&&add({n:0,m:1});
+$('next').onclick=()=>{if(running){endTurn();ref=null;still=0}};
+$('undo').onclick=()=>{if(!running)return;if(turn.length){turn=[];tips=[]}else{const h=hist.pop();if(h){cur=h.cur;players[cur].left=h.left}}winner=null;ref=null;still=0;render()};
+</script></body></html>
