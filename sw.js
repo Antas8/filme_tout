@@ -1,4 +1,4 @@
-const C='flechettes-11';
+const C='flechettes-12';
 const F=["./", "b500.woff2", "b700.woff2", "camera.js", "exo500.woff2", "exo700.woff2", "icon-192.png", "icon-512.png", "index.html", "manifest.webmanifest"];
 self.addEventListener('install',e=>e.waitUntil(caches.open(C).then(c=>c.addAll(F)).then(()=>self.skipWaiting())));
 self.addEventListener('fetch',e=>{

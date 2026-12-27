@@ -10,7 +10,7 @@ document.head.append(el('style',`
 #cam.mini canvas{margin:0;max-height:160px}
 #cam.mini .row{display:none}
 #cam.mini p{font-size:12px}`));
-const box=el('div',`<p id="cmsg"></p><canvas id="ccv" width="800" height="800"></canvas><div class="row"><button id="cok" class="go">Valider</button></div><div class="row"><button id="cfile">Charger le modèle</button><button id="cman">Saisie manuelle</button></div><input id="cinput" type="file" accept=".onnx" hidden><p><small>Modèle Dart Sense © Ben Willshaw, CC BY-NC 4.0</small></p>`);
+const box=el('div',`<p id="cmsg"></p><canvas id="ccv" width="800" height="800"></canvas><div class="row"><button id="credo">Recommencer</button><button id="chand">Placer à la main</button></div><div class="row"><button id="cok" class="go">Valider</button></div><div class="row"><button id="cfile">Charger le modèle</button><button id="cman">Saisie manuelle</button></div><input id="cinput" type="file" accept=".onnx" hidden><p><small>Modèle Dart Sense © Ben Willshaw, CC BY-NC 4.0</small></p>`);
 box.id='cam';box.hidden=true;document.body.append(box);
 const row=el('div',`<label for="saisie">Saisie</label><select id="saisie"><option value="man">Manuelle (cible cliquable)</option><option value="cam">Automatique (caméra)</option></select>`);
 row.className='row';$('go').parentElement.before(row);
@@ -24,6 +24,7 @@ const c=$('ccv'),g=c.getContext('2d',{willReadFrequently:true}),v=document.creat
 const small=document.createElement('canvas');small.width=small.height=160;const sg=small.getContext('2d',{willReadFrequently:true});
 /* angle (degrés, sens horaire depuis le haut) des repères détectés par le modèle */
 const CAL={0:351,1:171,2:261,3:81,5:297,6:117};
+const STEPS=['entre le 20 et le 1 (en haut)','entre le 6 et le 10 (à droite)','entre le 3 et le 19 (en bas)','entre le 11 et le 14 (à gauche)'];
 let session,stream,timer,run=0,H=null,shown=[],tracked=[],pending=[],empties=0,seen=0,prev,valid=false;
 const msg=t=>$('cmsg').textContent=t;
 
@@ -61,11 +62,38 @@ function homography(a,b){
  const h=M.map((r,i)=>r[8]/r[i]);
  return(x,y)=>{const d=h[6]*x+h[7]*y+1;return[(h[0]*x+h[1]*y+h[2])/d,(h[3]*x+h[4]*y+h[5])/d]};
 }
-/* coordonnées : image / 800, cible en rayons de 170 mm */
-function calibrate(found){
- const cal=found.filter(f=>f.k!==4);if(cal.length<4)return false;
- const img=cal.map(f=>[f.x/800,f.y/800]),brd=cal.map(f=>{const a=CAL[f.k]*Math.PI/180;return[Math.sin(a),-Math.cos(a)]});
- H={to:homography(img,brd),back:homography(brd,img)};return true;
+/* H relie les pixels vidéo (/1000) à la cible (rayon 170 mm = 1). view = carré de l'image analysé */
+let view=null,tries=0,taps=null;
+const pol=d=>[Math.sin(d*Math.PI/180),-Math.cos(d*Math.PI/180)];
+function fit(cal,ang){
+ const img=cal.map(f=>f.p),brd=ang.map(pol),to=homography(img,brd);
+ return{to,back:homography(brd,img),err:Math.max(...img.map((p,i)=>{const[x,y]=to(...p);return Math.hypot(x-brd[i][0],y-brd[i][1])*170}))};
+}
+/* au moins 5 repères pour vérifier ; corrige un repère pris sur le fil voisin (±18°) */
+function solve(cal){
+ if(cal.length<5)return null;
+ const base=cal.map(f=>CAL[f.k]),direct=fit(cal,base);if(direct.err<4)return direct;
+ let best=null;
+ for(let i=0;i<cal.length;i++)for(const d of[-18,18]){const a=base.slice();a[i]+=d;const h=fit(cal,a);if(!best||h.err<best.err)best=h}
+ return best.err<4?best:null;
+}
+function frameBoard(h){
+ const P=Array.from({length:40},(_,i)=>h.back(...pol(i*9))),xs=P.map(p=>p[0]*1000),ys=P.map(p=>p[1]*1000);
+ const x=(Math.min(...xs)+Math.max(...xs))/2,y=(Math.min(...ys)+Math.max(...ys))/2;
+ view={x,y,side:1.3*Math.max(Math.max(...xs)-Math.min(...xs),Math.max(...ys)-Math.min(...ys))};
+}
+const toVideo=(x,y)=>[(view.x-view.side/2+x*view.side/800)/1000,(view.y-view.side/2+y*view.side/800)/1000];
+const toCanvas=([x,y])=>[(x*1000-view.x+view.side/2)*800/view.side,(y*1000-view.y+view.side/2)*800/view.side];
+function centre(z){view={x:v.videoWidth/2,y:v.videoHeight/2,side:z*Math.min(v.videoWidth,v.videoHeight)}}
+function lock(h,text){H=h;frameBoard(h);$('cok').disabled=false;msg(text)}
+/* cherche la cible en essayant plusieurs cadrages */
+function search(found){
+ const cal=found.filter(f=>f.k!==4).map(f=>({k:f.k,p:toVideo(f.x,f.y)}));
+ const h=solve(cal);
+ if(h)return lock(h,'Cible reconnue. Vérifie les cercles jaunes puis valide.');
+ if(cal.length>=4&&tries%2===0){frameBoard(fit(cal,cal.map(f=>CAL[f.k])));tries++;return}
+ tries++;centre([1,.87,.75,1.15][(tries>>1)%4]);
+ msg(tries>8?'Cible non reconnue : appuie sur « Placer à la main ».':'Recherche de la cible…');
 }
 function scoreAt([X,Y]){
  const r=Math.hypot(X,Y)*170,a=(Math.atan2(X,-Y)*180/Math.PI+369)%360;
@@ -95,37 +123,47 @@ function moved(){
  if(prev)for(let i=0;i<d.length;i+=4)if(Math.abs(d[i+1]-prev[i+1])>30)n++;
  const first=!prev;prev=d;return first||n>160*160*.015;
 }
-function grab(){const s=Math.min(v.videoWidth,v.videoHeight);g.drawImage(v,(v.videoWidth-s)/2,(v.videoHeight-s)/2,s,s,0,0,800,800)}
+function grab(){
+ g.fillStyle='#000';g.fillRect(0,0,800,800);
+ const k=800/view.side;g.drawImage(v,-(view.x-view.side/2)*k,-(view.y-view.side/2)*k,v.videoWidth*k,v.videoHeight*k);
+}
 function draw(){
- if(!H)return;g.strokeStyle='#ffd166';g.lineWidth=2;
- for(const mm of[16,99,107,162,170]){g.beginPath();for(let a=0;a<=72;a++){const[x,y]=H.back(mm/170*Math.sin(a*Math.PI/36),mm/170*Math.cos(a*Math.PI/36));a?g.lineTo(x*800,y*800):g.moveTo(x*800,y*800)}g.stroke()}
- g.fillStyle='#ff4b57';g.font='bold 30px sans-serif';
- for(const p of shown){const[x,y]=H.back(...p),s=scoreAt(p);g.beginPath();g.arc(x*800,y*800,6,0,7);g.fill();g.fillText(label(s.v,s.m),x*800+10,y*800-8)}
+ g.strokeStyle='#ffd166';g.lineWidth=2;g.fillStyle='#ff4b57';g.font='bold 30px sans-serif';
+ const dot=(x,y)=>{g.beginPath();g.arc(x,y,6,0,7);g.fill()};
+ if(taps)taps.forEach(p=>dot(...toCanvas(p)));
+ if(!H)return;
+ for(const mm of[16,99,107,162,170]){g.beginPath();for(let a=0;a<=72;a++){const[x,y]=toCanvas(H.back(...pol(a*5).map(q=>q*mm/170)));a?g.lineTo(x,y):g.moveTo(x,y)}g.stroke()}
+ for(const p of shown){const[x,y]=toCanvas(H.back(...p)),s=scoreAt(p);dot(x,y);g.fillText(label(s.v,s.m),x+10,y-8)}
 }
 async function loop(id){
  if(id!==run)return;
  if(!S){stop();return}
  try{
   if(v.videoWidth){
+   if(!view)centre(1);
    grab();
-   if(!moved()){
-    const turn=()=>S&&S.id+':'+S.leg+':'+S.cur+':'+S.darts.length,before=turn();
+   if(!taps&&!moved()){
+    const turn=()=>S&&S.id+':'+S.leg+':'+S.cur+':'+S.darts.length,before=turn(),seenView=view;
     const found=await detect();
     if(id!==run||!S)return;
-    const ok=calibrate(found);
-    shown=H?found.filter(f=>f.k===4).map(f=>H.to(f.x/800,f.y/800)).filter(p=>Math.hypot(...p)<1.3):[];
-    if(!ok){if(!valid)msg('Repères introuvables : cadre toute la cible au centre, avec plus de lumière.')}
-    else if(!valid){$('cok').disabled=false;msg('Cible reconnue. Vérifie les cercles jaunes puis valide.')}
-    else if(before===turn())update(shown.slice());
-    draw();
+    if(!taps&&view===seenView){
+     if(!H)search(found);
+     else{
+      shown=found.filter(f=>f.k===4).map(f=>H.to(...toVideo(f.x,f.y))).filter(p=>Math.hypot(...p)<1.3);
+      if(valid&&before===turn())update(shown.slice());
+      grab();
+     }
+    }
    }
+   draw();
   }
  }catch(e){msg('Erreur d’analyse : '+(e.message||e))}
  timer=setTimeout(loop,250,id);
 }
+function reset(){H=null;view=null;taps=null;tries=0;valid=false;shown=[];prev=null;tracked=[];pending=[];seen=0;box.classList.remove('mini');$('cok').disabled=true}
 async function start(){
  box.hidden=false;if(stream)return;
- const id=++run;valid=false;H=null;prev=null;tracked=[];pending=[];seen=0;box.classList.remove('mini');$('cok').disabled=true;
+ const id=++run;reset();
  try{
   if(!await loadModel()||id!==run)return;
   msg('Ouverture de la caméra…');
@@ -135,8 +173,16 @@ async function start(){
  }catch(e){msg('Impossible de démarrer : autorise la caméra et vérifie la connexion au premier lancement.')}
 }
 function stop(){run++;clearTimeout(timer);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;box.hidden=true}
-c.onclick=()=>box.classList.remove('mini');
-$('cok').onclick=()=>{valid=true;box.classList.add('mini');msg('Caméra prête')};
+c.onclick=ev=>{
+ if(box.classList.contains('mini')){box.classList.remove('mini');return}
+ if(!taps||!stream)return;
+ const r=c.getBoundingClientRect();taps.push(toVideo((ev.clientX-r.left)*800/r.width,(ev.clientY-r.top)*800/r.height));
+ if(taps.length<4)return msg('Puis le bord extérieur du double '+STEPS[taps.length]+'.');
+ const h=fit(taps.map(p=>({p})),[9,99,189,279]);taps=null;lock(h,'Vérifie les cercles jaunes puis valide.');
+};
+$('chand').onclick=()=>{if(!stream)return;reset();view={x:v.videoWidth/2,y:v.videoHeight/2,side:Math.max(v.videoWidth,v.videoHeight)};taps=[];msg('Touche le bord extérieur du double '+STEPS[0]+'.')};
+$('credo').onclick=()=>{if(stream){reset();msg('Recherche de la cible…')}};
+$('cok').onclick=()=>{if(!H)return;valid=true;box.classList.add('mini');msg('Caméra prête')};
 $('cfile').onclick=()=>$('cinput').click();
 $('cinput').onchange=async()=>{const f=$('cinput').files[0];if(!f)return;stop();await (await caches.open(STORE)).put(KEYM,new Response(f));session=null;start()};
 $('cman').onclick=stop;
