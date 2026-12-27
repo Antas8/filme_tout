@@ -4,7 +4,7 @@ const el=(t,h,p={})=>{const d=document.createElement(t);d.innerHTML=h;return Obj
 document.head.append(el('style',`#cam{position:fixed;inset:0;z-index:20;background:#0a0909;overflow:auto;padding:calc(env(safe-area-inset-top,0px) + 10px) 10px 20px;text-align:center}
 #cam canvas{display:block;max-width:100%;max-height:60vh;margin:6px auto;border-radius:12px;touch-action:none}#cam .row button{flex:1;padding:11px 6px}#cam p{margin:4px 0}`));
 const box=el('div',`<p id="cmsg"></p><p><small id="cinfo"></small></p><canvas id="ccv" width="1024" height="1024"></canvas>
-<div class="row"><button id="ccal">Recalibrer</button><button id="cquit">Fermer</button></div>`,{id:'cam',hidden:true});
+<div class="row"><button id="ccal">Recalibrer</button><button id="chand">Placer à la main</button><button id="cquit">Fermer</button></div>`,{id:'cam',hidden:true});
 document.body.append(box);
 const row=el('div','<label for="saisie">Saisie</label><select id="saisie"><option value="man">Manuelle</option><option value="cam">Automatique (caméra)</option></select>',{className:'row'});
 $('go').parentElement.before(row);
@@ -55,13 +55,14 @@ async function loadModel(){
  if(!window.ort)await new Promise((ok,ko)=>document.head.append(el('script','',{src:ORT+'ort.webgpu.min.js',crossOrigin:'anonymous',onload:ok,onerror:ko})));
  ort.env.wasm.wasmPaths=ORT;ort.env.wasm.numThreads=1;
  const data=await r.arrayBuffer();
- try{if(!navigator.gpu)throw 0;session=await ort.InferenceSession.create(data,{executionProviders:['webgpu']});provider='GPU'}
+ try{if(!navigator.gpu||localStorage.getItem('flechettes-cpu'))throw 0;session=await ort.InferenceSession.create(data,{executionProviders:['webgpu']});provider='GPU'}
  catch(e){session=await ort.InferenceSession.create(data,{executionProviders:['wasm']});provider='processeur'}
 }
 /* coordonnées en pixels de la vidéo / 1000 */
 function grab(){g.fillStyle='#000';g.fillRect(0,0,1024,1024);const k=1024/view.side;g.drawImage(v,-(view.x-view.side/2)*k,-(view.y-view.side/2)*k,v.videoWidth*k,v.videoHeight*k)}
 const toVideo=(x,y)=>[(view.x+(x-.5)*view.side)/1000,(view.y+(y-.5)*view.side)/1000];
 const toCanvas=([x,y])=>[((x*1000-view.x)/view.side+.5)*1024,((y*1000-view.y)/view.side+.5)*1024];
+let taps=null;
 const inp=el('canvas','',{width:512,height:512}),ig=inp.getContext('2d',{willReadFrequently:true});
 /* analyse une image 512 px : soit un extrait de la vue, soit la vue entière réduite */
 async function detect(win){
@@ -146,11 +147,16 @@ async function loop(id){
  try{
   if(v.videoWidth){
    if(!view)centre();grab();
+   if(taps){g.fillStyle='#ff4b57';for(const p of taps){const q=toCanvas(p);g.beginPath();g.arc(...q,10,0,7);g.fill()}timer=setTimeout(loop,120,id);return}
    if(!H){
-    const used=view,o=await detect();if(id!==run||!S)return;
+    const used=view,o=await detect();if(id!==run||!S||taps)return timer=setTimeout(loop,120,id);
     const h=used===view&&calibrate(o);
     if(h&&h.n>=16){H=h;reframe();grab();setZone();ref=null;prev=null;msg('Cible reconnue, ne bouge plus…');$('cinfo').textContent=`${h.n}/40 points de cible (${provider})`}
-    else{tries++;view=null;msg('Recherche de la cible : cadre-la en entier.')}
+    else{tries++;view=null;
+     let max=0;for(const q of o.kp_conf)max=Math.max(max,q);
+     msg(tries>6?'Cible non reconnue : appuie sur « Placer à la main ».':'Recherche de la cible : cadre-la en entier.');
+     $('cinfo').textContent=`v15 · ${h?h.n:0}/40 points · confiance ${max.toFixed(2)} · ${provider} · ${v.videoWidth}×${v.videoHeight}`;
+     if(provider==='GPU'&&tries===3){msg('Le GPU ne répond pas correctement, passage sur le processeur…');try{localStorage.setItem('flechettes-cpu','1')}catch(e){}session=await ort.InferenceSession.create(await (await (await caches.open('flechettes-modele')).match('dart512.onnx')).arrayBuffer(),{executionProviders:['wasm']});provider='processeur';tries=0}}
    }else{
     if(!moved())await step();
     if(id!==run)return;
@@ -160,7 +166,7 @@ async function loop(id){
  }catch(e){msg('Erreur : '+(e.message||e))}
  timer=setTimeout(loop,120,id);
 }
-function reset(){view=H=prev=ref=null;tries=0;tracked=[];last=[];retry=0;seen=0;small2(false)}
+function reset(){taps=null;view=H=prev=ref=null;tries=0;tracked=[];last=[];retry=0;seen=0;small2(false)}
 async function start(){
  stop();const id=++run;reset();box.hidden=false;$('cinfo').textContent='';
  try{
@@ -172,7 +178,15 @@ async function start(){
  }catch(e){msg('Démarrage impossible : '+(e.message||'autorise la caméra et vérifie la connexion.'))}
 }
 function stop(){run++;clearTimeout(timer);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;box.hidden=true}
-c.onclick=()=>small2(false);
+const HAND=['entre le 20 et le 1','entre le 6 et le 10','entre le 3 et le 19','entre le 11 et le 14'];
+c.onclick=e=>{
+ if(box.style.width)return small2(false);
+ if(!taps)return;const r=c.getBoundingClientRect();taps.push(toVideo((e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height));
+ if(taps.length<4)return msg('Puis le bord extérieur du double '+HAND[taps.length]+'.');
+ const dst=[9,99,189,279].map(a=>[170*Math.sin(a*Math.PI/180),-170*Math.cos(a*Math.PI/180)]);
+ H={to:lsq(taps,dst),back:lsq(dst,taps),n:4};taps=null;reframe();grab();setZone();ref=null;prev=null;msg('Cible placée, ne bouge plus…');
+};
+$('chand').onclick=()=>{if(!stream)return;reset();tries=0;centre();taps=[];msg('Cible vide. Touche le bord extérieur du double '+HAND[0]+'.')};
 $('ccal').onclick=()=>{reset();msg('Cible vide. Recherche…')};
 $('cquit').onclick=stop;
 toggle.onclick=()=>stream?stop():start();
