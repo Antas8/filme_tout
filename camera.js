@@ -1,192 +1,191 @@
-/* Saisie automatique par caméra : s'appuie sur S, throwDart() et next() de index.html */
+/* Caméra + modèle entraîné sur le téléphone. S'appuie sur S, throwDart(), next(), label() de index.html */
 (()=>{
-const el=(t,h)=>{const d=document.createElement(t);d.innerHTML=h;return d};
-document.head.append(el('style',`
-#cam{position:fixed;inset:0;z-index:20;background:#0a0909;overflow:auto;padding:calc(env(safe-area-inset-top,0px) + 12px) 12px 12px;text-align:center}
-#cam canvas{display:block;max-width:100%;max-height:65vh;margin:8px auto;touch-action:none;border-radius:12px}
-#cam p{margin:4px 0;font-weight:700}
-#cam .row button{flex:1}
-#cam.mini{inset:auto 8px calc(env(safe-area-inset-bottom,0px) + 90px) auto;width:120px;padding:4px;border:2px solid #d0202e;border-radius:14px}
-#cam.mini canvas{margin:0;max-height:160px}
-#cam.mini .row{display:none}
-#cam.mini p{font-size:12px}`));
-const box=el('div',`<p id="cmsg"></p><canvas id="ccv" width="800" height="800"></canvas><div class="row"><button id="credo">Recommencer</button><button id="chand">Placer à la main</button></div><div class="row"><button id="cok" class="go">Valider</button></div><div class="row"><button id="cfile">Charger le modèle</button><button id="cman">Saisie manuelle</button></div><input id="cinput" type="file" accept=".onnx" hidden><p><small>Modèle Dart Sense © Ben Willshaw, CC BY-NC 4.0</small></p>`);
-box.id='cam';box.hidden=true;document.body.append(box);
-const row=el('div',`<label for="saisie">Saisie</label><select id="saisie"><option value="man">Manuelle (cible cliquable)</option><option value="cam">Automatique (caméra)</option></select>`);
-row.className='row';$('go').parentElement.before(row);
-try{$('saisie').value=localStorage.getItem('flechettes-saisie')||'man'}catch(e){}
-$('saisie').onchange=()=>{try{localStorage.setItem('flechettes-saisie',$('saisie').value)}catch(e){}};
+const el=(t,h,p={})=>{const d=document.createElement(t);d.innerHTML=h;return Object.assign(d,p)};
+document.head.append(el('style',`#cam{position:fixed;inset:0;z-index:20;background:#0a0909;overflow:auto;padding:calc(env(safe-area-inset-top,0px) + 10px) 10px 20px;text-align:center}
+#cam canvas{display:block;max-width:100%;max-height:60vh;margin:6px auto;border-radius:12px;touch-action:none}#cam .row button{flex:1;padding:11px 6px}#cam p{margin:4px 0}`));
+const box=el('div',`<p id="cmsg"></p><p><small id="cinfo"></small></p><canvas id="ccv"></canvas><canvas id="czoom" width="480" height="480" hidden></canvas>
+<div class="row" id="rlab" hidden><button id="cskip">Ignorer</button><button id="csave" class="go" disabled>Enregistrer</button></div>
+<div class="row"><button id="ccal">Recalibrer</button><button id="ctrain">Entraîner</button></div>
+<div class="row"><button id="cexp">Exporter</button><button id="cimp">Importer</button><button id="cquit">Fermer</button></div><input id="cfile" type="file" accept=".json" hidden>`,{id:'cam',hidden:true});
+document.body.append(box);
+const row=el('div','<label for="saisie">Saisie</label><select id="saisie"><option value="man">Manuelle</option><option value="cam">Automatique (caméra)</option></select>',{className:'row'});
+const tab=el('div','<button id="ctab" style="flex:1">🧠 Modèle (apprentissage)</button>',{className:'row'});
+$('go').parentElement.before(row);$('go').parentElement.after(tab);
 const toggle=el('button','📷 Caméra');$('quit').before(toggle);
 
-
-const ORT='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/', STORE='flechettes-modele', KEYM='modele.onnx';
-const c=$('ccv'),g=c.getContext('2d',{willReadFrequently:true}),v=document.createElement('video');v.muted=true;v.playsInline=true;
-const small=document.createElement('canvas');small.width=small.height=160;const sg=small.getContext('2d',{willReadFrequently:true});
-/* angle (degrés, sens horaire depuis le haut) des repères détectés par le modèle */
-const CAL={0:351,1:171,2:261,3:81,5:297,6:117};
-const STEPS=['entre le 20 et le 1 (en haut)','entre le 6 et le 10 (à droite)','entre le 3 et le 19 (en bas)','entre le 11 et le 14 (à gauche)'];
-let session,stream,timer,run=0,H=null,shown=[],tracked=[],pending=[],empties=0,seen=0,prev,valid=false;
+const TF='https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js',N=96,HM=24,MIN=150;
+const c=$('ccv'),g=c.getContext('2d',{willReadFrequently:true}),z=$('czoom'),zg=z.getContext('2d'),v=el('video','',{muted:true,playsInline:true});
+const pc=el('canvas','',{width:N,height:N}),pg=pc.getContext('2d',{willReadFrequently:true});
+const zfull=el('canvas','',{width:480,height:480});
+const STEPS=['entre le 20 et le 1','entre le 6 et le 10','entre le 3 et le 19','entre le 11 et le 14'];
+const BRD=[9,99,189,279].map(a=>[170*Math.sin(a*Math.PI/180),-170*Math.cos(a*Math.PI/180)]);
+let mode='train',stream,timer,run=0,W,H,pts=[],zone,area=0,prev,ref,empty,still=0,pend=null,seen=0,model,training=false,count=0;
 const msg=t=>$('cmsg').textContent=t;
 
-async function loadModel(){
- if(session)return true;
- msg('Chargement du modèle (12 Mo au premier lancement)…');
- const store=await caches.open(STORE);let r=await store.match(KEYM);
- if(!r){const f=await fetch('modele-flechettes.onnx');
-  if(!f.ok){msg('Modèle introuvable : vérifie que modele-flechettes.onnx est bien sur GitHub.');return false}
-  await store.put(KEYM,f.clone());r=f}
- if(!window.ort)await new Promise((ok,ko)=>{const t=document.createElement('script');t.src=ORT+'ort.webgpu.min.js';t.crossOrigin='anonymous';t.onload=ok;t.onerror=ko;document.head.append(t)});
- ort.env.wasm.wasmPaths=ORT;ort.env.wasm.numThreads=1;
- const data=await r.arrayBuffer();
- try{session=await ort.InferenceSession.create(data,{executionProviders:['webgpu','wasm']})}
- catch(e){session=await ort.InferenceSession.create(data,{executionProviders:['wasm']})}
- return true;
-}
-async function detect(){
- const d=g.getImageData(0,0,800,800).data,N=640000,x=new Float32Array(3*N);
- for(let i=0;i<N;i++){x[i]=d[4*i]/255;x[N+i]=d[4*i+1]/255;x[2*N+i]=d[4*i+2]/255}
- const out=Object.values(await session.run({[session.inputNames[0]]:new ort.Tensor('float32',x,[1,3,800,800])}))[0];
- const o=out.data,n=out.dims[2],nc=out.dims[1]-4,found=[];
- for(let i=0;i<n;i++){let s=0,k=0;for(let j=0;j<nc;j++){const q=o[(4+j)*n+i];if(q>s){s=q;k=j}}
-  if(s>(k===4?.3:.6))found.push({k,s,x:o[i],y:o[n+i]})}
- found.sort((a,b)=>b.s-a.s);
- const keep=[];for(const f of found)if(keep.every(q=>q.k!==f.k||(f.k===4&&Math.hypot(q.x-f.x,q.y-f.y)>8)))keep.push(f);
- return keep;
-}
-/* homographie aux moindres carrés (4 à 6 repères) */
 function homography(a,b){
- const M=Array.from({length:8},()=>Array(9).fill(0));
- a.forEach(([x,y],i)=>{const[u,w]=b[i];for(const[r,t]of[[[x,y,1,0,0,0,-u*x,-u*y],u],[[0,0,0,x,y,1,-w*x,-w*y],w]])for(let p=0;p<8;p++){for(let q=0;q<8;q++)M[p][q]+=r[p]*r[q];M[p][8]+=r[p]*t}});
+ const M=[];a.forEach(([x,y],i)=>{const[u,w]=b[i];M.push([x,y,1,0,0,0,-u*x,-u*y,u],[0,0,0,x,y,1,-w*x,-w*y,w])});
  for(let i=0;i<8;i++){let m=i;for(let r=i+1;r<8;r++)if(Math.abs(M[r][i])>Math.abs(M[m][i]))m=r;[M[i],M[m]]=[M[m],M[i]];
   for(let r=0;r<8;r++)if(r!==i){const f=M[r][i]/M[i][i];for(let k=i;k<9;k++)M[r][k]-=f*M[i][k]}}
- const h=M.map((r,i)=>r[8]/r[i]);
- return(x,y)=>{const d=h[6]*x+h[7]*y+1;return[(h[0]*x+h[1]*y+h[2])/d,(h[3]*x+h[4]*y+h[5])/d]};
+ const h=M.map((r,i)=>r[8]/r[i]);return(x,y)=>{const d=h[6]*x+h[7]*y+1;return[(h[0]*x+h[1]*y+h[2])/d,(h[3]*x+h[4]*y+h[5])/d]};
 }
-/* H relie les pixels vidéo (/1000) à la cible (rayon 170 mm = 1). view = carré de l'image analysé */
-let view=null,tries=0,taps=null;
-const pol=d=>[Math.sin(d*Math.PI/180),-Math.cos(d*Math.PI/180)];
-function fit(cal,ang){
- const img=cal.map(f=>f.p),brd=ang.map(pol),to=homography(img,brd);
- return{to,back:homography(brd,img),err:Math.max(...img.map((p,i)=>{const[x,y]=to(...p);return Math.hypot(x-brd[i][0],y-brd[i][1])*170}))};
+function score([X,Y]){
+ const r=Math.hypot(X,Y);if(r<=7.15)return{v:25,m:2};if(r<=16.7)return{v:25,m:1};if(r>170)return{v:0,m:0};
+ return{v:ORDER[Math.floor((Math.atan2(X,-Y)*180/Math.PI+369)%360/18)],m:r>=160?2:r>=97.4&&r<=107.4?3:1};
 }
-/* au moins 5 repères pour vérifier ; corrige un repère pris sur le fil voisin (±18°) */
-function solve(cal){
- if(cal.length<5)return null;
- const base=cal.map(f=>CAL[f.k]),direct=fit(cal,base);if(direct.err<4)return direct;
- let best=null;
- for(let i=0;i<cal.length;i++)for(const d of[-18,18]){const a=base.slice();a[i]+=d;const h=fit(cal,a);if(!best||h.err<best.err)best=h}
- return best.err<4?best:null;
+/* base d'exemples */
+const db=new Promise((ok,ko)=>{const r=indexedDB.open('flechettes-ia',1);r.onupgradeneeded=()=>r.result.createObjectStore('s',{autoIncrement:true});r.onsuccess=()=>ok(r.result);r.onerror=ko});
+const tx=async(m,f)=>{const t=(await db).transaction('s',m),r=f(t.objectStore('s'));return new Promise((ok,ko)=>{t.oncomplete=()=>ok(r.result);t.onerror=ko})};
+const samples=()=>tx('readonly',s=>s.getAll());
+async function info(){count=await tx('readonly',s=>s.count());let m='';try{m=localStorage.getItem('flechettes-ia-score')||''}catch(e){}
+ $('cinfo').textContent=count+' fléchettes apprises'+(m?' · '+m:' · modèle pas encore entraîné')}
+
+/* réseau créé de zéro : entrée = image + différence, sortie = carte de position de la pointe */
+function loadTf(){return window.tf?Promise.resolve():new Promise((ok,ko)=>document.head.append(el('script','',{src:TF,crossOrigin:'anonymous',onload:ok,onerror:ko})))}
+function build(){
+ const m=tf.sequential(),conv=(filters,o={})=>m.add(tf.layers.conv2d({filters,kernelSize:3,padding:'same',activation:'relu',kernelInitializer:'heNormal',...o}));
+ conv(16,{inputShape:[N,N,2],strides:2});conv(16);conv(32,{strides:2});conv(32);const up=()=>m.add(tf.layers.upSampling2d({size:[2,2]}));
+ conv(48,{strides:2});conv(64,{strides:2});conv(64);up();conv(48);up();conv(32);
+ m.add(tf.layers.conv2d({filters:1,kernelSize:1,padding:'same'}));m.add(tf.layers.flatten());return m;
 }
-function frameBoard(h){
- const P=Array.from({length:40},(_,i)=>h.back(...pol(i*9))),xs=P.map(p=>p[0]*1000),ys=P.map(p=>p[1]*1000);
- const x=(Math.min(...xs)+Math.max(...xs))/2,y=(Math.min(...ys)+Math.max(...ys))/2;
- view={x,y,side:1.3*Math.max(Math.max(...xs)-Math.min(...xs),Math.max(...ys)-Math.min(...ys))};
+async function getModel(){await loadTf();if(!model)try{model=await tf.loadLayersModel('indexeddb://flechette')}catch(e){}return model}
+/* variante aléatoire d'un exemple : décalage, rotation, zoom, lumière */
+function augment(s,x,o,on){
+ const a=on?(Math.random()-.5)*.5:0,k=on?.85+Math.random()*.3:1,dx=on?(Math.random()-.5)*16:0,dy=on?(Math.random()-.5)*16:0,gain=on?.75+Math.random()*.5:1,bias=on?(Math.random()-.5)*.15:0;
+ const co=Math.cos(a)*k,si=Math.sin(a)*k,h=N/2;
+ for(let y=0;y<N;y++)for(let u=0;u<N;u++){const X=u-h-dx,Y=y-h-dy,sx=Math.round((co*X+si*Y)/(k*k)+h),sy=Math.round((co*Y-si*X)/(k*k)+h),i=o+(y*N+u)*2;
+  if(sx>=0&&sy>=0&&sx<N&&sy<N){const j=(sy*N+sx)*2;x[i]=s.img[j]/255*gain+bias;x[i+1]=(s.img[j+1]-128)/128*gain}}
+ const X=s.tx*N-h,Y=s.ty*N-h;return[(co*X-si*Y+h+dx)/4,(si*X+co*Y+h+dy)/4];
 }
-const toVideo=(x,y)=>[(view.x-view.side/2+x*view.side/800)/1000,(view.y-view.side/2+y*view.side/800)/1000];
-const toCanvas=([x,y])=>[(x*1000-view.x+view.side/2)*800/view.side,(y*1000-view.y+view.side/2)*800/view.side];
-function centre(z){view={x:v.videoWidth/2,y:v.videoHeight/2,side:z*Math.min(v.videoWidth,v.videoHeight)}}
-function lock(h,text){H=h;frameBoard(h);$('cok').disabled=false;msg(text)}
-/* cherche la cible en essayant plusieurs cadrages */
-function search(found){
- const cal=found.filter(f=>f.k!==4).map(f=>({k:f.k,p:toVideo(f.x,f.y)}));
- const h=solve(cal);
- if(h)return lock(h,'Cible reconnue. Vérifie les cercles jaunes puis valide.');
- if(cal.length>=4&&tries%2===0){frameBoard(fit(cal,cal.map(f=>CAL[f.k])));tries++;return}
- tries++;centre([1,.87,.75,1.15][(tries>>1)%4]);
- msg(tries>8?'Cible non reconnue : appuie sur « Placer à la main ».':'Recherche de la cible…');
+function batch(list,on){
+ const x=new Float32Array(list.length*N*N*2),y=new Float32Array(list.length*HM*HM);
+ list.forEach((s,b)=>{const[px,py]=augment(s,x,b*N*N*2,on);let sum=0;const o=b*HM*HM;
+  for(let j=0;j<HM;j++)for(let i=0;i<HM;i++)sum+=y[o+j*HM+i]=Math.exp(-((i+.5-px)**2+(j+.5-py)**2)/1.5)+1e-12;
+  for(let i=0;i<HM*HM;i++)y[o+i]/=sum});
+ return[tf.tensor4d(x,[list.length,N,N,2]),tf.tensor2d(y,[list.length,HM*HM])];
 }
-function scoreAt([X,Y]){
- const r=Math.hypot(X,Y)*170,a=(Math.atan2(X,-Y)*180/Math.PI+369)%360;
- const ringGap=Math.min(...[7.15,16.7,97.4,107.4,160,170].map(e=>Math.abs(r-e)));
- const wireGap=r>16.7&&r<170?Math.min(a%18,18-a%18)*Math.PI/180*r:99;
- const near=Math.min(ringGap,wireGap)<2;
- if(r<=7.15)return{v:25,m:2,near};if(r<=16.7)return{v:25,m:1,near};if(r>170)return{v:0,m:0,near};
- return{v:ORDER[Math.floor(a/18)],m:r>=160?2:r>=97.4&&r<=107.4?3:1,near};
+function decode(p,o){
+ let best=o;for(let i=o;i<o+HM*HM;i++)if(p[i]>p[best])best=i;
+ const bx=(best-o)%HM,by=(best-o)/HM|0;let sx=0,sy=0,s=0;
+ for(let j=Math.max(0,by-2);j<=Math.min(HM-1,by+2);j++)for(let i=Math.max(0,bx-2);i<=Math.min(HM-1,bx+2);i++){const q=p[o+j*HM+i];s+=q;sx+=q*(i+.5);sy+=q*(j+.5)}
+ return{tx:sx/s/HM,ty:sy/s/HM,sure:s};
 }
-const dist=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1])*170;
-function update(darts){
- if(!darts.length){
-  pending=[];
-  if(tracked.length&&++empties>=2){tracked=[];if(seen){seen=0;while(!S.over)throwDart(0,0);if(S.winner===null)next()}}
+const predict=list=>tf.tidy(()=>{const[x]=batch(list,false),p=tf.softmax(model.predict(x)).dataSync();return list.map((_,i)=>decode(p,i*HM*HM))});
+const board=(s,tx,ty)=>homography(s.cal,BRD)(s.box.x+tx*s.box.side,s.box.y+ty*s.box.side);
+async function train(){
+ if(training)return;const all=await samples();if(all.length<40)return msg('Il faut au moins 40 fléchettes avant un premier entraînement.');
+ training=true;let lock;
+ try{lock=await navigator.wakeLock.request('screen')}catch(e){}
+ try{
+  msg('Préparation…');await getModel();model=model||build();
+  const val=all.filter((_,i)=>i%5===4),tr=all.filter((_,i)=>i%5!==4),opt=tf.train.adam(.001);
+  model.compile({optimizer:opt,loss:(y,p)=>tf.losses.softmaxCrossEntropy(y,p)});
+  const EPOCHS=80;
+  for(let e=0;e<EPOCHS&&training;e++){
+   if(e===55)opt.learningRate=.0002;
+   tf.util.shuffle(tr);let loss=0,n=0;
+   for(let i=0;i<tr.length;i+=16){const[x,y]=batch(tr.slice(i,i+16),true);loss+=await model.trainOnBatch(x,y);n++;x.dispose();y.dispose();await tf.nextFrame()}
+   msg(`Apprentissage ${e+1}/${EPOCHS} · erreur ${(loss/n).toFixed(2)} · laisse l’écran allumé`);
+  }
+  await model.save('indexeddb://flechette');
+  /* mesure sur des fléchettes jamais utilisées pour apprendre */
+  const errs=[];let good=0;
+  for(let i=0;i<val.length;i+=32){const part=val.slice(i,i+32);predict(part).forEach((p,k)=>{const s=part[k],a=board(s,p.tx,p.ty),b=board(s,s.tx,s.ty),A=score(a),B=score(b);errs.push(Math.hypot(a[0]-b[0],a[1]-b[1]));if(A.v===B.v&&A.m===B.m)good++})}
+  errs.sort((a,b)=>a-b);
+  const res=`${Math.round(good/val.length*100)} % de scores justes sur ${val.length} tests, écart médian ${errs[errs.length>>1].toFixed(1)} mm`;
+  try{localStorage.setItem('flechettes-ia-score',res)}catch(e){}
+  msg('Entraînement terminé : '+res+'.');await info();
+ }catch(e){msg('Entraînement impossible : '+(e.message||e))}
+ training=false;if(lock)lock.release();
+}
+
+/* analyse d'image */
+function frame(){const d=g.getImageData(0,0,W,H).data,o=new Uint8Array(W*H);for(let i=0;i<o.length;i++)o[i]=(d[4*i]*3+d[4*i+1]*6+d[4*i+2])/10;return o}
+function diff(a,b){const m=new Uint8Array(a.length);let n=0;for(let i=0;i<a.length;i++)if(zone[i]&&Math.abs(a[i]-b[i])>25){m[i]=1;n++}return{m,n}}
+/* découpe carrée autour de la zone qui a changé */
+function patch(m,now,before){
+ let best=[];
+ for(let i=0;i<m.length;i++)if(m[i]){const q=[i];m[i]=0;for(let k=0;k<q.length;k++)for(let dx=-3;dx<=3;dx++)for(let dy=-3;dy<=3;dy++){const j=q[k]+dx+dy*W;if(m[j]){m[j]=0;q.push(j)}}if(q.length>best.length)best=q}
+ if(best.length<60)return null;
+ let x0=W,x1=0,y0=H,y1=0;for(const i of best){const x=i%W,y=i/W|0;x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,y);y1=Math.max(y1,y)}
+ const side=Math.max(160,1.3*Math.max(x1-x0,y1-y0)),b={x:(x0+x1-side)/2,y:(y0+y1-side)/2,side};
+ const img=new Uint8Array(N*N*2);
+ for(let j=0;j<N;j++)for(let i=0;i<N;i++){const x=Math.round(b.x+(i+.5)*side/N),y=Math.round(b.y+(j+.5)*side/N);
+  if(x>=0&&y>=0&&x<W&&y<H){const p=y*W+x,k=(j*N+i)*2;img[k]=now[p];img[k+1]=Math.max(0,Math.min(255,128+now[p]-before[p]))}else img[(j*N+i)*2+1]=128}
+ return{img,box:b,cal:pts.map(p=>p.slice())};
+}
+function zoom(){
+ zg.drawImage(zfull,0,0);
+ if(pend.tx!=null){zg.strokeStyle='#ff4b57';zg.lineWidth=2;const x=pend.tx*480,y=pend.ty*480;zg.beginPath();zg.arc(x,y,9,0,7);zg.moveTo(x-18,y);zg.lineTo(x+18,y);zg.moveTo(x,y-18);zg.lineTo(x,y+18);zg.stroke()}
+}
+function labelUI(on){$('czoom').hidden=$('rlab').hidden=!on;c.hidden=on;$('csave').disabled=true;if(!on)pend=null}
+async function analyse(now){
+ const a=diff(now,ref),e=diff(now,empty);
+ if(e.n<area*.0012){ref=empty=now;
+  if(mode==='play'&&seen&&S){seen=0;while(!S.over)throwDart(0,0);if(S.winner===null)next()}
   return}
- empties=0;
- const fresh=darts.filter(p=>tracked.every(q=>dist(p,q)>10));
- // une fléchette n'est comptée qu'après deux images concordantes
- for(const p of fresh)if(pending.some(q=>dist(p,q)<6)){
-  tracked.push(p);
-  if(!S.over){const s=scoreAt(p);seen++;throwDart(s.v,s.m);msg(label(s.v,s.m)+(s.near?' : près du fil, vérifie':''))}
- }
- pending=fresh.filter(p=>!tracked.includes(p));
+ if(a.n<area*.0012){ref=now;return}
+ if(a.n>area*.15||e.n<diff(ref,empty).n){return}
+ const p=patch(a.m,now,ref);ref=now;if(!p)return;
+ if(mode==='train'){pend=p;const k=v.videoWidth/W;zfull.getContext('2d').drawImage(v,p.box.x*k,p.box.y*k,p.box.side*k,p.box.side*k,0,0,480,480);labelUI(true);zoom();msg('Touche précisément la POINTE de la fléchette.')}
+ else if(!S.over){const[q]=predict([p]),s=score(board(p,q.tx,q.ty));seen++;throwDart(s.v,s.m);msg(label(s.v,s.m)+(q.sure<.6?' : incertain, vérifie':''))}
 }
-function moved(){
- sg.drawImage(c,0,0,160,160);const d=sg.getImageData(0,0,160,160).data;let n=0;
- if(prev)for(let i=0;i<d.length;i+=4)if(Math.abs(d[i+1]-prev[i+1])>30)n++;
- const first=!prev;prev=d;return first||n>160*160*.015;
+function setZone(){
+ const to=homography(pts,BRD);zone=new Uint8Array(W*H);area=0;
+ for(let y=3;y<H-3;y++)for(let x=3;x<W-3;x++)if(Math.hypot(...to(x,y))<230){zone[y*W+x]=1;area++}
+ ref=empty=null;still=0;prev=new Uint8Array(W*H);
 }
-function grab(){
- g.fillStyle='#000';g.fillRect(0,0,800,800);
- const k=800/view.side;g.drawImage(v,-(view.x-view.side/2)*k,-(view.y-view.side/2)*k,v.videoWidth*k,v.videoHeight*k);
-}
-function draw(){
- g.strokeStyle='#ffd166';g.lineWidth=2;g.fillStyle='#ff4b57';g.font='bold 30px sans-serif';
- const dot=(x,y)=>{g.beginPath();g.arc(x,y,6,0,7);g.fill()};
- if(taps)taps.forEach(p=>dot(...toCanvas(p)));
- if(!H)return;
- for(const mm of[16,99,107,162,170]){g.beginPath();for(let a=0;a<=72;a++){const[x,y]=toCanvas(H.back(...pol(a*5).map(q=>q*mm/170)));a?g.lineTo(x,y):g.moveTo(x,y)}g.stroke()}
- for(const p of shown){const[x,y]=toCanvas(H.back(...p)),s=scoreAt(p);dot(x,y);g.fillText(label(s.v,s.m),x+10,y-8)}
-}
+function calibrate(){pts=[];zone=null;labelUI(false);try{localStorage.removeItem('flechettes-cal')}catch(e){}msg('Cible VIDE. Touche le bord extérieur du double '+STEPS[0]+'.')}
 async function loop(id){
  if(id!==run)return;
- if(!S){stop();return}
+ if(mode==='play'&&!S)return stop();
  try{
-  if(v.videoWidth){
-   if(!view)centre(1);
-   grab();
-   if(!taps&&!moved()){
-    const turn=()=>S&&S.id+':'+S.leg+':'+S.cur+':'+S.darts.length,before=turn(),seenView=view;
-    const found=await detect();
-    if(id!==run||!S)return;
-    if(!taps&&view===seenView){
-     if(!H)search(found);
-     else{
-      shown=found.filter(f=>f.k===4).map(f=>H.to(...toVideo(f.x,f.y))).filter(p=>Math.hypot(...p)<1.3);
-      if(valid&&before===turn())update(shown.slice());
-      grab();
-     }
-    }
-   }
-   draw();
+  if(v.videoWidth&&!pend&&!training){
+   const k=960/Math.max(v.videoWidth,v.videoHeight),w=Math.round(v.videoWidth*k),h=Math.round(v.videoHeight*k);
+   if(w!==W||h!==H){W=c.width=w;H=c.height=h;let old;try{old=JSON.parse(localStorage.getItem('flechettes-cal'))}catch(e){}
+    if(old&&old.W===W&&old.H===H){pts=old.pts;setZone();msg('Calibration reprise. Cible vide, ne bouge plus…')}else calibrate()}
+   g.drawImage(v,0,0,W,H);
+   if(zone){const now=frame(),moving=diff(now,prev).n>area*.002;prev=now;still=moving?0:still+1;
+    if(still===4){if(!ref){ref=empty=now;msg(mode==='train'?'Prêt : lance une fléchette.':'Caméra prête.')}else await analyse(now)}}
+   g.fillStyle='#ff4b57';for(const p of pts){g.beginPath();g.arc(...p,6,0,7);g.fill()}
+   if(zone){const back=homography(BRD,pts);g.strokeStyle='#ffd166';g.lineWidth=1;for(const r of[16,99,107,162,170]){g.beginPath();for(let a=0;a<=72;a++){const p=back(r*Math.sin(a*Math.PI/36),r*Math.cos(a*Math.PI/36));a?g.lineTo(...p):g.moveTo(...p)}g.stroke()}}
   }
- }catch(e){msg('Erreur d’analyse : '+(e.message||e))}
- timer=setTimeout(loop,250,id);
+ }catch(e){msg('Erreur : '+(e.message||e))}
+ timer=setTimeout(loop,150,id);
 }
-function reset(){H=null;view=null;taps=null;tries=0;valid=false;shown=[];prev=null;tracked=[];pending=[];seen=0;box.classList.remove('mini');$('cok').disabled=true}
-async function start(){
- box.hidden=false;if(stream)return;
- const id=++run;reset();
+async function start(m){
+ stop();mode=m;const id=++run;box.hidden=false;W=H=0;seen=0;labelUI(false);$('ctrain').hidden=$('cexp').hidden=$('cimp').hidden=m==='play';
+ await info();
  try{
-  if(!await loadModel()||id!==run)return;
+  if(m==='play'&&!(await getModel()&&count>=MIN))return msg(`Modèle pas prêt : enregistre au moins ${MIN} fléchettes puis entraîne-le dans l’onglet Modèle.`);
   msg('Ouverture de la caméra…');
   const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1920},height:{ideal:1080}}});
-  if(id!==run){s.getTracks().forEach(t=>t.stop());return}
-  stream=s;v.srcObject=s;await v.play();msg('Recherche de la cible…');loop(id);
- }catch(e){msg('Impossible de démarrer : autorise la caméra et vérifie la connexion au premier lancement.')}
+  if(id!==run)return s.getTracks().forEach(t=>t.stop());
+  stream=s;v.srcObject=s;await v.play();loop(id);
+ }catch(e){msg('Caméra ou bibliothèque indisponible. Vérifie l’autorisation et la connexion.')}
 }
-function stop(){run++;clearTimeout(timer);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;box.hidden=true}
-c.onclick=ev=>{
- if(box.classList.contains('mini')){box.classList.remove('mini');return}
- if(!taps||!stream)return;
- const r=c.getBoundingClientRect();taps.push(toVideo((ev.clientX-r.left)*800/r.width,(ev.clientY-r.top)*800/r.height));
- if(taps.length<4)return msg('Puis le bord extérieur du double '+STEPS[taps.length]+'.');
- const h=fit(taps.map(p=>({p})),[9,99,189,279]);taps=null;lock(h,'Vérifie les cercles jaunes puis valide.');
+function stop(){run++;training=false;clearTimeout(timer);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;box.hidden=true}
+const at=(e,el,w,h)=>{const r=el.getBoundingClientRect();return[(e.clientX-r.left)*w/r.width,(e.clientY-r.top)*h/r.height]};
+c.onclick=e=>{
+ if(!stream||zone||pts.length>3)return;pts.push(at(e,c,W,H));
+ if(pts.length<4)return msg('Puis '+STEPS[pts.length]+'.');
+ setZone();try{localStorage.setItem('flechettes-cal',JSON.stringify({W,H,pts}))}catch(e){}
+ msg('Vérifie les cercles jaunes (sinon Recalibrer). Ne bouge plus…');
 };
-$('chand').onclick=()=>{if(!stream)return;reset();view={x:v.videoWidth/2,y:v.videoHeight/2,side:Math.max(v.videoWidth,v.videoHeight)};taps=[];msg('Touche le bord extérieur du double '+STEPS[0]+'.')};
-$('credo').onclick=()=>{if(stream){reset();msg('Recherche de la cible…')}};
-$('cok').onclick=()=>{if(!H)return;valid=true;box.classList.add('mini');msg('Caméra prête')};
-$('cfile').onclick=()=>$('cinput').click();
-$('cinput').onchange=async()=>{const f=$('cinput').files[0];if(!f)return;stop();await (await caches.open(STORE)).put(KEYM,new Response(f));session=null;start()};
-$('cman').onclick=stop;
-toggle.onclick=()=>stream?stop():start();
-$('go').addEventListener('click',()=>{if($('saisie').value==='cam'&&S)start()});
-['next','undo'].forEach(id=>$(id).addEventListener('click',()=>{seen=0;pending=[]}));
+z.onclick=e=>{if(!pend)return;const[x,y]=at(e,z,1,1);pend.tx=x;pend.ty=y;zoom();const s=score(board(pend,x,y));msg('Score : '+label(s.v,s.m)+'. Ajuste la croix ou enregistre.');$('csave').disabled=false};
+$('csave').onclick=async()=>{const s=pend;labelUI(false);still=0;await tx('readwrite',o=>o.add(s));await info();msg('Enregistré. Fléchette suivante, ou retire les fléchettes.')};
+$('cskip').onclick=()=>{labelUI(false);still=0;msg('Ignoré.')};
+$('ccal').onclick=calibrate;$('ctrain').onclick=train;$('cquit').onclick=stop;
+$('cexp').onclick=async()=>{const d=(await samples()).map(s=>({...s,img:btoa(String.fromCharCode(...s.img))}));
+ el('a','',{href:URL.createObjectURL(new Blob([JSON.stringify(d)])),download:'exemples-flechettes.json'}).click()};
+$('cimp').onclick=()=>$('cfile').click();
+$('cfile').onchange=async()=>{try{for(const s of JSON.parse(await $('cfile').files[0].text())){s.img=Uint8Array.from(atob(s.img),q=>q.charCodeAt(0));await tx('readwrite',o=>o.add(s))}msg('Exemples importés.')}catch(e){msg('Fichier illisible.')}info()};
+$('ctab').onclick=()=>start('train');
+toggle.onclick=()=>start('play');
+$('go').addEventListener('click',()=>{if($('saisie').value==='cam'&&S)start('play')});
+['next','undo'].forEach(id=>$(id).addEventListener('click',()=>{seen=0}));
+/* en match, la page se réduit en vignette */
+new MutationObserver(()=>{const mini=mode==='play'&&$('cmsg').textContent==='Caméra prête.';if(mini)small(true)}).observe($('cmsg'),{childList:true});
+function small(on){box.style.cssText=on?'inset:auto 8px 90px auto;width:130px;padding:4px;border:2px solid #d0202e;border-radius:14px':'';for(const r of box.querySelectorAll('.row'))r.style.display=on?'none':''}
+box.addEventListener('click',e=>{if(e.target===c&&box.style.width)small(false)},true);
+['ctab','go'].forEach(id=>$(id).addEventListener('click',()=>small(false)));
 })();
